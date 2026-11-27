@@ -92,39 +92,50 @@ export function initEnvironment(env) {
   };
 }
 
-// Helper functions for JST timezone handling
-export function getStartOfDayJST(date) {
-  // Convert to JST (UTC+9)
-  const jstOffset = 9 * 60 * 60 * 1000; // 9 hours in milliseconds
-  const jstDate = new Date(date.getTime() + jstOffset);
-  
-  // Set to start of day in JST
-  jstDate.setUTCHours(0, 0, 0, 0);
-  
-  // Convert back to UTC for API calls
-  return new Date(jstDate.getTime() - jstOffset);
+// --- JST date handling ----------------------------------------------------
+// Every run is about one "issue date": a calendar day in Japan time
+// (YYYY-MM-DD). Everything else (the HN time range, the campaign name, the
+// date shown in the issue, the URL announced on social media) is derived
+// from that one string, so they can never disagree, whatever time the run
+// starts and whatever the server's time zone is.
+
+const JST_OFFSET_MS = 9 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+// Yesterday's date in Japan time, as YYYY-MM-DD.
+export function getIssueDateJST(now = new Date()) {
+  const jst = new Date(now.getTime() + JST_OFFSET_MS - DAY_MS);
+  return jst.toISOString().slice(0, 10);
 }
 
-export function getCurrentJSTDate() {
-  const now = new Date();
-  const jstOffset = 9 * 60 * 60 * 1000; // 9 hours in milliseconds
-  return new Date(now.getTime() + jstOffset);
+// Returns true for a real calendar date in YYYY-MM-DD form.
+export function isValidIssueDate(dateStr) {
+  if (typeof dateStr !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const t = new Date(Date.UTC(y, m - 1, d));
+  return t.getUTCFullYear() === y && t.getUTCMonth() === m - 1 && t.getUTCDate() === d;
+}
+
+// Derived values for an issue date.
+export function issueDateInfo(dateStr) {
+  if (!isValidIssueDate(dateStr)) throw new Error(`Invalid issue date: ${dateStr}`);
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const start = new Date(Date.UTC(y, m - 1, d) - JST_OFFSET_MS); // 00:00 JST
+  const end = new Date(start.getTime() + DAY_MS);                  // next 00:00 JST
+  const label = start.toLocaleDateString('ja-JP', {
+    year: 'numeric', month: 'long', day: 'numeric', timeZone: 'Asia/Tokyo'
+  });
+  return { dateStr, start, end, label, campaignName: `HN 日々のまとめ - ${label}` };
 }
 
 // Core functionality
-export async function fetchHNData(dayOffset = 0) {
-  const jstNow = getCurrentJSTDate();
-  const jstDayRef = new Date(jstNow);
-  jstDayRef.setDate(jstDayRef.getDate() - dayOffset);
-  
-  const dayStart = getStartOfDayJST(jstDayRef);
-  const dayEnd = new Date(dayStart.getTime() + 24 * 60 * 60 * 1000);
-  const numericDayStart = Math.floor(dayStart.getTime() / 1000);
-  const numericDayEnd = Math.floor(dayEnd.getTime() / 1000);
-  
-  console.log(`Fetching HN data for JST date: ${jstDayRef.toISOString().split('T')[0]}`);
-  console.log(`UTC range: ${dayStart.toISOString()} to ${dayEnd.toISOString()}`);
-  
+export async function fetchHNData(issue) {
+  const numericDayStart = Math.floor(issue.start.getTime() / 1000);
+  const numericDayEnd = Math.floor(issue.end.getTime() / 1000);
+
+  console.log(`Fetching HN data for JST date: ${issue.dateStr}`);
+  console.log(`UTC range: ${issue.start.toISOString()} to ${issue.end.toISOString()}`);
+
   try {
     const algoliaURL = `https://hn.algolia.com/api/v1/search?tags=story&numericFilters=created_at_i>=${numericDayStart},created_at_i<${numericDayEnd}&hitsPerPage=30`;
     const algoliaResp = await fetchWithTimeout(algoliaURL);
@@ -170,7 +181,7 @@ export async function fetchHNData(dayOffset = 0) {
     }
     
     return {
-      dayStartISOString: jstDayRef.toISOString(), // Return JST date for display
+      dayStartISOString: issue.start.toISOString(), // 00:00 JST of the issue date
       posts: postsWithComments
     };
   } catch (error) {
@@ -371,7 +382,9 @@ export function generateNewsletterHTML(data, aiSummary) {
 }
 
 // Main function that runs the entire newsletter generation and sending process
-export async function generateAndSendNewsletter() {
+// dateStr: issue date (YYYY-MM-DD, JST). Defaults to yesterday in Japan time.
+export async function generateAndSendNewsletter(dateStr = getIssueDateJST()) {
+  const issue = issueDateInfo(dateStr);
   console.log('--- Checking Environment Variables ---');
   console.log(`Using LISTMONK_API_URL: ${LISTMONK_API_URL}`);
   console.log(`LISTMONK_API_KEY set: ${!!LISTMONK_API_KEY}`);
@@ -384,20 +397,10 @@ export async function generateAndSendNewsletter() {
     const encoded = btoa(credentials);
 
     // Idempotency Check (don't send the same newsletter twice)
-    // Use JST for date calculations
-    const jstNow = getCurrentJSTDate();
-    const jstYesterday = new Date(jstNow);
-    jstYesterday.setDate(jstYesterday.getDate() - 1);
-    
-    const formattedDateCheck = jstYesterday.toLocaleDateString('ja-JP', {
-      year: 'numeric',
-      month: 'long',
-      day: 'numeric',
-      timeZone: 'Asia/Tokyo'
-    });
-    const expectedCampaignName = `HN 日々のまとめ - ${formattedDateCheck}`;
+    const formattedDateCheck = issue.label;
+    const expectedCampaignName = issue.campaignName;
     console.log(`Checking for existing campaign named: ${expectedCampaignName}`);
-    console.log(`JST reference date: ${jstYesterday.toISOString().split('T')[0]}`);
+    console.log(`Issue date (JST): ${issue.dateStr}`);
 
     // Check if this campaign already exists
     // The search is a substring match ("…11月2日" also matches "…11月20日"),
@@ -424,7 +427,8 @@ export async function generateAndSendNewsletter() {
             return { 
                 success: true,
                 message: `Newsletter for ${formattedDateCheck} already sent. Skipped.`,
-                skipped: true
+                skipped: true,
+                issueDate: issue.dateStr
             };
         }
         console.log(`No existing campaign found for ${formattedDateCheck}. Proceeding to create.`);
@@ -463,8 +467,8 @@ export async function generateAndSendNewsletter() {
     }
 
     // Fetch HN data for yesterday (JST)
-    console.log('Fetching HN data for yesterday (JST)...');
-    const data = await fetchHNData(1);
+    console.log(`Fetching HN data for ${issue.dateStr} (JST)...`);
+    const data = await fetchHNData(issue);
     console.log('HN data fetched successfully.');
     
     // Generate AI summary
@@ -535,7 +539,13 @@ export async function generateAndSendNewsletter() {
     return { 
       success: true,
       message: 'Newsletter created and sent successfully',
-      campaignId: campaign.data.id
+      campaignId: campaign.data.id,
+      issueDate: issue.dateStr,
+      // Used for social link cards: the three highest-scoring stories.
+      highlights: [...data.posts]
+        .sort((a, b) => (Number(b.post.points) || 0) - (Number(a.post.points) || 0))
+        .slice(0, 3)
+        .map(({ post }) => String(post.title ?? ''))
     };
   } catch (error) {
     console.error('Newsletter creation error:', error);
