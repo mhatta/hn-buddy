@@ -5,7 +5,7 @@ import cloudflare from '@astrojs/cloudflare';
 // https://astro.build/config
 export default defineConfig({
   // Site configuration
-  site: 'https://hn-buddy.com/',
+  site: 'https://hn-matome.pages.dev/',
   
   // Output mode for server-side rendering
   output: 'server',

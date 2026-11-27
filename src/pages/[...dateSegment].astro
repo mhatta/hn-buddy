@@ -291,6 +291,11 @@ if (dateParseError) {
   pageTitleSuffix = displayDateForNav;
 }
 const pageTitle = `HN 日々のまとめ - ${pageTitleSuffix}`;
+// Open Graph / link-card metadata (used by Mastodon, Slack, etc.)
+const siteBase = Astro.site ?? Astro.url;
+const ogUrl = new URL(Astro.url.pathname, siteBase).href;
+const ogImage = new URL('/og.png', siteBase).href;
+const ogDescription = 'Hacker News の前日の人気投稿とコメントを、毎朝8時に日本語でまとめてお届けします。';
 ---
 
 <html lang="ja">
@@ -301,6 +306,16 @@ const pageTitle = `HN 日々のまとめ - ${pageTitleSuffix}`;
     <meta name="generator" content={Astro.generator} />
     <meta name="description" content={`HN 日々のまとめ - Hacker News の人気投稿やコメントを毎日日本語でダイジェスト ${pageTitleSuffix}`} />
     <title>{pageTitle}</title>
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="HN 日々のまとめ" />
+    <meta property="og:title" content={pageTitle} />
+    <meta property="og:description" content={ogDescription} />
+    <meta property="og:url" content={ogUrl} />
+    <meta property="og:image" content={ogImage} />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:locale" content="ja_JP" />
+    <meta name="twitter:card" content="summary_large_image" />
     <style>
       /* Add styles for the new header link */
       .header-story-link {

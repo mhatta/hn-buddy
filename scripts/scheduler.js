@@ -4,6 +4,7 @@
 // Add dotenv support for local development
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
+import { readFileSync } from 'fs';
 import { timingSafeEqual } from 'crypto';
 import { config } from 'dotenv';
 
@@ -14,7 +15,7 @@ config({ path: join(__dirname, '.env') });
 // Import required packages
 import express from 'express';
 import cron from 'node-cron';
-import { initEnvironment, generateAndSendNewsletter } from './lib/newsletter.js';
+import { initEnvironment, generateAndSendNewsletter, getIssueDateJST, isValidIssueDate, issueDateInfo } from './lib/newsletter.js';
 
 // Parse command line arguments
 const args = process.argv.slice(2);
@@ -32,24 +33,33 @@ const SOCIAL_TIMEOUT_MS = 20000;
 // Social posting
 // ---------------------------------------------------------------------------
 
-// Date (YYYY-MM-DD, JST) of the issue that the current run is about:
-// "yesterday" in Japan time.
-function getIssueDateJST(now = new Date()) {
-  const jst = new Date(now.getTime() + 9 * 60 * 60 * 1000);
-  jst.setUTCDate(jst.getUTCDate() - 1);
-  return jst.toISOString().split('T')[0];
+// Thumbnail for link cards (also served by the site as /og.png).
+let OG_IMAGE = null;
+try {
+  OG_IMAGE = readFileSync(join(__dirname, 'assets', 'og.png'));
+} catch {
+  console.warn('assets/og.png not found; link cards will have no thumbnail');
 }
 
-function buildAnnouncement() {
-  const dateStr = getIssueDateJST();
-  const url = `${SITE_BASE_URL}/${dateStr}`;
-  return { dateStr, url, text: `HN 日々のまとめ更新！ ${url}` };
+// issueDate: YYYY-MM-DD (JST). highlights: top story titles, if known.
+function buildAnnouncement(issueDate, highlights = []) {
+  const { label } = issueDateInfo(issueDate);
+  const url = `${SITE_BASE_URL}/${issueDate}`;
+  const titles = highlights.filter(Boolean).join(' / ');
+  const description = (titles ? `今回の話題: ${titles}` : 'Hacker Newsの前日の人気投稿とコメントを日本語でまとめました。').slice(0, 300);
+  return {
+    dateStr: issueDate,
+    url,
+    title: `HN 日々のまとめ - ${label}`,
+    description,
+    text: `HN 日々のまとめ更新！ ${url}`,
+  };
 }
 
 const bluesky = {
   name: 'bluesky',
   isConfigured: () => Boolean(process.env.BLUESKY_HANDLE && process.env.BLUESKY_PASSWORD),
-  async post({ text, url }) {
+  async post({ text, url, title, description }) {
     // Use an App Password (Settings > Privacy and security > App passwords),
     // not the account password.
     const service = (process.env.BLUESKY_SERVICE || 'https://bsky.social').replace(/\/+$/, '');
@@ -67,6 +77,24 @@ const bluesky = {
       throw new Error(`Bluesky auth failed: ${authResponse.status} ${authResponse.statusText}`);
     }
     const authData = await authResponse.json();
+
+    // Bluesky does not fetch link previews itself; the client has to attach
+    // an app.bsky.embed.external card (and upload the thumbnail as a blob).
+    const external = { uri: url, title, description };
+    if (OG_IMAGE) {
+      try {
+        const blobResponse = await fetch(`${service}/xrpc/com.atproto.repo.uploadBlob`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'image/png', 'Authorization': `Bearer ${authData.accessJwt}` },
+          body: OG_IMAGE,
+          signal: AbortSignal.timeout(SOCIAL_TIMEOUT_MS),
+        });
+        if (!blobResponse.ok) throw new Error(`${blobResponse.status} ${blobResponse.statusText}`);
+        external.thumb = (await blobResponse.json()).blob;
+      } catch (e) {
+        console.warn('Bluesky thumbnail upload failed, posting card without image:', e instanceof Error ? e.message : e);
+      }
+    }
 
     const urlStart = text.indexOf(url);
     const byteStart = Buffer.byteLength(text.substring(0, urlStart), 'utf8');
@@ -89,6 +117,7 @@ const bluesky = {
             index: { byteStart, byteEnd },
             features: [{ $type: 'app.bsky.richtext.facet#link', uri: url }],
           }],
+          embed: { $type: 'app.bsky.embed.external', external },
           createdAt: new Date().toISOString(),
         },
       }),
@@ -135,8 +164,8 @@ const POSTERS = [bluesky, mastodon];
 
 // Post the announcement to every configured network. One failing network
 // does not affect the others.
-async function postToSocial() {
-  const announcement = buildAnnouncement();
+async function postToSocial(issueDate = getIssueDateJST(), highlights = []) {
+  const announcement = buildAnnouncement(issueDate, highlights);
   const active = POSTERS.filter(p => p.isConfigured());
   const results = {};
 
@@ -163,10 +192,10 @@ async function postToSocial() {
 // Generate the newsletter, then announce it. Announce only when a new issue
 // was actually sent in this run; when today's issue already existed
 // (skipped), nothing is posted, so a repeated trigger cannot spam followers.
-async function generateNewsletterAndPost() {
+async function generateNewsletterAndPost(issueDate = getIssueDateJST()) {
   try {
-    console.log('Starting newsletter generation...');
-    const newsletterResult = await generateAndSendNewsletter();
+    console.log(`Starting newsletter generation for ${issueDate}...`);
+    const newsletterResult = await generateAndSendNewsletter(issueDate);
 
     if (!newsletterResult.success) {
       console.log('Newsletter generation failed, skipping social posts');
@@ -177,7 +206,7 @@ async function generateNewsletterAndPost() {
       return { ...newsletterResult, social: { skipped: true, reason: 'already_sent' } };
     }
 
-    const social = await postToSocial();
+    const social = await postToSocial(newsletterResult.issueDate, newsletterResult.highlights);
     return { ...newsletterResult, social };
   } catch (error) {
     console.error('Error in newsletter generation and posting:', error);
@@ -210,6 +239,17 @@ function requireTriggerToken(req, res, next) {
   next();
 }
 
+// Optional ?date=YYYY-MM-DD on manual triggers (to re-run a missed day).
+// Defaults to yesterday in Japan time; today and future dates are rejected.
+function issueDateFromRequest(req) {
+  const requested = req.query.date;
+  if (requested === undefined) return getIssueDateJST();
+  if (typeof requested !== 'string' || !isValidIssueDate(requested) || requested > getIssueDateJST()) {
+    return null;
+  }
+  return requested;
+}
+
 // Prevent two overlapping runs (e.g. cron + manual trigger).
 let running = false;
 async function runExclusive(fn) {
@@ -236,15 +276,19 @@ app.get('/ping', (req, res) => {
 
 // Generate + send newsletter, then post to social networks.
 app.post('/trigger', requireTriggerToken, async (req, res) => {
-  console.log('Manual newsletter generation and posting triggered');
-  const result = await runExclusive(generateNewsletterAndPost);
+  const issueDate = issueDateFromRequest(req);
+  if (!issueDate) return res.status(400).json({ success: false, error: 'date must be YYYY-MM-DD and not later than yesterday (JST)' });
+  console.log(`Manual newsletter generation and posting triggered for ${issueDate}`);
+  const result = await runExclusive(() => generateNewsletterAndPost(issueDate));
   res.status(result.success ? 200 : 500).json(result);
 });
 
 // Re-post the announcement only (e.g. after fixing a social network token).
 app.post('/trigger/social', requireTriggerToken, async (req, res) => {
-  console.log('Manual social posting triggered');
-  const result = await runExclusive(postToSocial);
+  const issueDate = issueDateFromRequest(req);
+  if (!issueDate) return res.status(400).json({ success: false, error: 'date must be YYYY-MM-DD and not later than yesterday (JST)' });
+  console.log(`Manual social posting triggered for ${issueDate}`);
+  const result = await runExclusive(() => postToSocial(issueDate));
   res.json(result);
 });
 
@@ -281,7 +325,7 @@ console.log('==============================================');
 
 cron.schedule(CRON_SCHEDULE, async () => {
   console.log(`Newsletter generation and posting triggered by schedule at ${new Date().toISOString()}`);
-  const result = await runExclusive(generateNewsletterAndPost);
+  const result = await runExclusive(() => generateNewsletterAndPost());
   console.log('Scheduled newsletter and posting result:', JSON.stringify(result));
 }, { timezone: 'Etc/UTC' });
 

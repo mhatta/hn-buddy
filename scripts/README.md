@@ -103,6 +103,7 @@ Manual triggers require `Authorization: Bearer $TRIGGER_TOKEN` and are disabled 
 
 - `POST /trigger` — generate and send the newsletter, then announce it on the configured social networks. If today's issue already exists, nothing is sent or posted.
 - `POST /trigger/social` — post the announcement only (e.g. after fixing a social network token).
+- Both accept `?date=YYYY-MM-DD` (a day in Japan time, not later than yesterday) to re-run a specific issue, e.g. after a failed morning run. Without it, the issue for yesterday (JST) is used, whatever time it is run.
 - `GET /` — health check; `GET /ping` — keep-alive.
 
 ## Environment Variables
@@ -116,6 +117,7 @@ Manual triggers require `Authorization: Bearer $TRIGGER_TOKEN` and are disabled 
 | `TRIGGER_TOKEN` | Secret for manual triggers (`openssl rand -hex 32`) | No (manual triggers disabled if unset) |
 | `SITE_BASE_URL` | Public site URL used in announcements (default: `https://hn-matome.pages.dev`) | No |
 | `BLUESKY_HANDLE` / `BLUESKY_PASSWORD` | Bluesky handle and **App Password** | No |
+| `BLUESKY_SERVICE` | PDS URL (default: `https://bsky.social`) | No |
 | `MASTODON_INSTANCE_URL` | e.g. `https://mastodon.social` | No |
 | `MASTODON_ACCESS_TOKEN` | Access token with the `write:statuses` scope only | No |
 | `MASTODON_VISIBILITY` | `public` (default), `unlisted`, `private` | No |
