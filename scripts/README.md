@@ -38,9 +38,11 @@ Before deploying to Railway, you can test locally:
    npm run test
    ```
 
-4. Access the web interface:
-   - http://localhost:3333/ - Status page
-   - http://localhost:3333/trigger - Manually trigger the newsletter
+4. Check the service and trigger a run manually:
+   ```bash
+   curl http://localhost:3333/
+   curl -X POST -H "Authorization: Bearer $TRIGGER_TOKEN" http://localhost:3333/trigger
+   ```
 
 ## Deployment to Railway
 
@@ -97,7 +99,11 @@ Before deploying to Railway, you can test locally:
 
 ## Testing
 
-You can manually trigger the newsletter by visiting the `/trigger` endpoint. The health check is available at the root path.
+Manual triggers require `Authorization: Bearer $TRIGGER_TOKEN` and are disabled when `TRIGGER_TOKEN` is unset (or shorter than 32 characters).
+
+- `POST /trigger` — generate and send the newsletter, then announce it on the configured social networks. If today's issue already exists, nothing is sent or posted.
+- `POST /trigger/social` — post the announcement only (e.g. after fixing a social network token).
+- `GET /` — health check; `GET /ping` — keep-alive.
 
 ## Environment Variables
 
@@ -106,6 +112,12 @@ You can manually trigger the newsletter by visiting the `/trigger` endpoint. The
 | `LISTMONK_API_URL` | URL of your Listmonk instance | Yes |
 | `LISTMONK_API_KEY` | API key for Listmonk | Yes |
 | `GOOGLE_AI_API_KEY` | Google AI API key for Gemini | Yes |
+| `TRIGGER_TOKEN` | Secret for manual triggers (`openssl rand -hex 32`) | No (manual triggers disabled if unset) |
+| `SITE_BASE_URL` | Public site URL used in announcements (default: `https://hn-matome.pages.dev`) | No |
+| `BLUESKY_HANDLE` / `BLUESKY_PASSWORD` | Bluesky handle and **App Password** | No |
+| `MASTODON_INSTANCE_URL` | e.g. `https://mastodon.social` | No |
+| `MASTODON_ACCESS_TOKEN` | Access token with the `write:statuses` scope only | No |
+| `MASTODON_VISIBILITY` | `public` (default), `unlisted`, `private` | No |
 | `PORT` | Port for the service (default: 3333) | No |
 
 ## Customizing the Schedule

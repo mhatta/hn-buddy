@@ -4,6 +4,7 @@
 // Add dotenv support for local development
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
+import { timingSafeEqual } from 'crypto';
 import { config } from 'dotenv';
 
 // Load environment variables from .env file when running locally
@@ -21,286 +22,269 @@ const isTestMode = args.includes('--test');
 
 // Create Express app
 const app = express();
+app.disable('x-powered-by');
 const port = process.env.PORT || 3333;
 
-// Bluesky posting function
-async function postToBluesky() {
-  try {
-    const blueskyHandle = process.env.BLUESKY_HANDLE;
-    const blueskyPassword = process.env.BLUESKY_PASSWORD;
-    
-    if (!blueskyHandle || !blueskyPassword) {
-      console.log('Bluesky credentials not configured, skipping post');
-      return { success: false, reason: 'credentials_missing' };
-    }
+const SITE_BASE_URL = (process.env.SITE_BASE_URL || 'https://hn-matome.pages.dev').replace(/\/+$/, '');
+const SOCIAL_TIMEOUT_MS = 20000;
 
-    console.log('Attempting to post to Bluesky...');
+// ---------------------------------------------------------------------------
+// Social posting
+// ---------------------------------------------------------------------------
 
-    // Create session with Bluesky
-    const authResponse = await fetch('https://bsky.social/xrpc/com.atproto.server.createSession', {
+// Date (YYYY-MM-DD, JST) of the issue that the current run is about:
+// "yesterday" in Japan time.
+function getIssueDateJST(now = new Date()) {
+  const jst = new Date(now.getTime() + 9 * 60 * 60 * 1000);
+  jst.setUTCDate(jst.getUTCDate() - 1);
+  return jst.toISOString().split('T')[0];
+}
+
+function buildAnnouncement() {
+  const dateStr = getIssueDateJST();
+  const url = `${SITE_BASE_URL}/${dateStr}`;
+  return { dateStr, url, text: `HN 日々のまとめ更新！ ${url}` };
+}
+
+const bluesky = {
+  name: 'bluesky',
+  isConfigured: () => Boolean(process.env.BLUESKY_HANDLE && process.env.BLUESKY_PASSWORD),
+  async post({ text, url }) {
+    // Use an App Password (Settings > Privacy and security > App passwords),
+    // not the account password.
+    const service = (process.env.BLUESKY_SERVICE || 'https://bsky.social').replace(/\/+$/, '');
+
+    const authResponse = await fetch(`${service}/xrpc/com.atproto.server.createSession`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        identifier: blueskyHandle,
-        password: blueskyPassword,
+        identifier: process.env.BLUESKY_HANDLE,
+        password: process.env.BLUESKY_PASSWORD,
       }),
+      signal: AbortSignal.timeout(SOCIAL_TIMEOUT_MS),
     });
-
     if (!authResponse.ok) {
       throw new Error(`Bluesky auth failed: ${authResponse.status} ${authResponse.statusText}`);
     }
-
     const authData = await authResponse.json();
-    const accessJwt = authData.accessJwt;
 
-    // Generate the newsletter URL based on previous day's date (JST)
-    const now = new Date();
-    // Convert to JST (UTC+9)
-    const jstDate = new Date(now.getTime() + (9 * 60 * 60 * 1000));
-    // Subtract one day (24 hours = 24 * 60 * 60 * 1000 milliseconds)
-    const previousDay = new Date(jstDate.getTime() - (24 * 60 * 60 * 1000));
-    const dateStr = previousDay.toISOString().split('T')[0]; // YYYY-MM-DD format
-    const newsletterUrl = `https://hn-matome.pages.dev/${dateStr}`;
+    const urlStart = text.indexOf(url);
+    const byteStart = Buffer.byteLength(text.substring(0, urlStart), 'utf8');
+    const byteEnd = byteStart + Buffer.byteLength(url, 'utf8');
 
-    // Create the post content
-    const postText = `HN 日々のまとめ更新！ ${newsletterUrl}`;
-    
-    // Find URL positions in the text for facets
-    const urlStart = postText.indexOf(newsletterUrl);
-    const urlEnd = urlStart + newsletterUrl.length;
-
-    // Create post with facets for clickable links
-    const postResponse = await fetch('https://bsky.social/xrpc/com.atproto.repo.createRecord', {
+    const postResponse = await fetch(`${service}/xrpc/com.atproto.repo.createRecord`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': `Bearer ${accessJwt}`,
+        'Authorization': `Bearer ${authData.accessJwt}`,
       },
       body: JSON.stringify({
         repo: authData.did,
         collection: 'app.bsky.feed.post',
         record: {
-          text: postText,
-          facets: [
-            {
-              index: {
-                byteStart: Buffer.from(postText.substring(0, urlStart), 'utf8').length,
-                byteEnd: Buffer.from(postText.substring(0, urlEnd), 'utf8').length,
-              },
-              features: [
-                {
-                  $type: 'app.bsky.richtext.facet#link',
-                  uri: newsletterUrl,
-                },
-              ],
-            },
-          ],
-          createdAt: new Date().toISOString(),
           $type: 'app.bsky.feed.post',
+          text,
+          langs: ['ja'],
+          facets: [{
+            index: { byteStart, byteEnd },
+            features: [{ $type: 'app.bsky.richtext.facet#link', uri: url }],
+          }],
+          createdAt: new Date().toISOString(),
         },
       }),
+      signal: AbortSignal.timeout(SOCIAL_TIMEOUT_MS),
     });
-
     if (!postResponse.ok) {
       throw new Error(`Bluesky post failed: ${postResponse.status} ${postResponse.statusText}`);
     }
-
     const postData = await postResponse.json();
-    console.log('Successfully posted to Bluesky:', postData.uri);
-    
-    return { 
-      success: true, 
-      uri: postData.uri,
-      text: postText,
-      url: newsletterUrl
-    };
+    return { uri: postData.uri };
+  },
+};
 
-  } catch (error) {
-    console.error('Error posting to Bluesky:', error);
-    return { 
-      success: false, 
-      error: error instanceof Error ? error.message : String(error) 
-    };
+const mastodon = {
+  name: 'mastodon',
+  isConfigured: () => Boolean(process.env.MASTODON_INSTANCE_URL && process.env.MASTODON_ACCESS_TOKEN),
+  async post({ text, dateStr }) {
+    // Token: Preferences > Development > New application, scope write:statuses only.
+    const instance = process.env.MASTODON_INSTANCE_URL.replace(/\/+$/, '');
+    const response = await fetch(`${instance}/api/v1/statuses`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${process.env.MASTODON_ACCESS_TOKEN}`,
+        // Mastodon de-duplicates requests carrying the same key (for ~1 hour).
+        'Idempotency-Key': `hn-matome-${dateStr}`,
+      },
+      body: JSON.stringify({
+        status: text,
+        visibility: process.env.MASTODON_VISIBILITY || 'public',
+        language: 'ja',
+      }),
+      signal: AbortSignal.timeout(SOCIAL_TIMEOUT_MS),
+    });
+    if (!response.ok) {
+      throw new Error(`Mastodon post failed: ${response.status} ${response.statusText}`);
+    }
+    const data = await response.json();
+    return { uri: data.url || data.uri };
+  },
+};
+
+const POSTERS = [bluesky, mastodon];
+
+// Post the announcement to every configured network. One failing network
+// does not affect the others.
+async function postToSocial() {
+  const announcement = buildAnnouncement();
+  const active = POSTERS.filter(p => p.isConfigured());
+  const results = {};
+
+  for (const p of POSTERS) {
+    if (!p.isConfigured()) results[p.name] = { success: false, reason: 'not_configured' };
   }
+
+  const settled = await Promise.allSettled(active.map(p => p.post(announcement)));
+  settled.forEach((r, i) => {
+    const name = active[i].name;
+    if (r.status === 'fulfilled') {
+      console.log(`Posted to ${name}:`, r.value.uri);
+      results[name] = { success: true, ...r.value };
+    } else {
+      const error = r.reason instanceof Error ? r.reason.message : String(r.reason);
+      console.error(`Error posting to ${name}:`, error);
+      results[name] = { success: false, error };
+    }
+  });
+
+  return { url: announcement.url, results };
 }
 
-// Enhanced newsletter generation with Bluesky posting
+// Generate the newsletter, then announce it. Announce only when a new issue
+// was actually sent in this run; when today's issue already existed
+// (skipped), nothing is posted, so a repeated trigger cannot spam followers.
 async function generateNewsletterAndPost() {
   try {
     console.log('Starting newsletter generation...');
     const newsletterResult = await generateAndSendNewsletter();
-    
-    if (newsletterResult.success) {
-      console.log('Newsletter generated successfully, posting to Bluesky...');
-      const blueskyResult = await postToBluesky();
-      
-      return {
-        ...newsletterResult,
-        bluesky: blueskyResult
-      };
-    } else {
-      console.log('Newsletter generation failed, skipping Bluesky post');
-      return {
-        ...newsletterResult,
-        bluesky: { success: false, reason: 'newsletter_failed' }
-      };
+
+    if (!newsletterResult.success) {
+      console.log('Newsletter generation failed, skipping social posts');
+      return { ...newsletterResult, social: { skipped: true, reason: 'newsletter_failed' } };
     }
+    if (newsletterResult.skipped) {
+      console.log('Issue already existed, skipping social posts');
+      return { ...newsletterResult, social: { skipped: true, reason: 'already_sent' } };
+    }
+
+    const social = await postToSocial();
+    return { ...newsletterResult, social };
   } catch (error) {
     console.error('Error in newsletter generation and posting:', error);
     return {
       success: false,
       error: error instanceof Error ? error.message : String(error),
-      bluesky: { success: false, reason: 'newsletter_error' }
+      social: { skipped: true, reason: 'newsletter_error' },
     };
   }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP endpoints
+// ---------------------------------------------------------------------------
+
+// Manual triggers require "Authorization: Bearer $TRIGGER_TOKEN".
+// If TRIGGER_TOKEN is not set, manual triggers are disabled entirely.
+function requireTriggerToken(req, res, next) {
+  const expected = process.env.TRIGGER_TOKEN || '';
+  if (expected.length < 32) {
+    return res.status(403).json({ success: false, error: 'manual trigger disabled' });
+  }
+  const header = req.get('authorization') || '';
+  const supplied = header.startsWith('Bearer ') ? header.slice(7) : '';
+  const a = Buffer.from(supplied);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !timingSafeEqual(a, b)) {
+    return res.status(401).json({ success: false, error: 'unauthorized' });
+  }
+  next();
+}
+
+// Prevent two overlapping runs (e.g. cron + manual trigger).
+let running = false;
+async function runExclusive(fn) {
+  if (running) return { success: false, error: 'a run is already in progress' };
+  running = true;
+  try {
+    return await fn();
+  } finally {
+    running = false;
+  }
+}
+
+// Minimal health check: no configuration details are exposed.
+app.get('/', (req, res) => {
+  res.type('text/plain').send(
+    `HN Buddy scheduler: running${isTestMode ? ' (TEST MODE)' : ''}\nNext scheduled run: ${getNextRunTime()}\n`
+  );
+});
+
+// Kept unauthenticated: used by an uptime monitor to keep the service awake.
+app.get('/ping', (req, res) => {
+  res.send('pong');
+});
+
+// Generate + send newsletter, then post to social networks.
+app.post('/trigger', requireTriggerToken, async (req, res) => {
+  console.log('Manual newsletter generation and posting triggered');
+  const result = await runExclusive(generateNewsletterAndPost);
+  res.status(result.success ? 200 : 500).json(result);
+});
+
+// Re-post the announcement only (e.g. after fixing a social network token).
+app.post('/trigger/social', requireTriggerToken, async (req, res) => {
+  console.log('Manual social posting triggered');
+  const result = await runExclusive(postToSocial);
+  res.json(result);
+});
+
+// ---------------------------------------------------------------------------
+// Schedule
+// ---------------------------------------------------------------------------
+
+// Schedule: Run every day at 8:00 JST (23:00 UTC, since JST = UTC+9)
+// In test mode, run every minute for easier testing
+const CRON_SCHEDULE = isTestMode ? '* * * * *' : '0 23 * * *';
+
+// node-cron 3.x has no nextDate(); compute it for the fixed daily schedule.
+function getNextRunTime() {
+  if (isTestMode) return 'every minute (TEST MODE)';
+  const now = new Date();
+  const next = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 23, 0, 0));
+  if (next <= now) next.setUTCDate(next.getUTCDate() + 1);
+  return next.toISOString();
 }
 
 // Print environment info on startup
 console.log('======== HN BUDDY NEWSLETTER SCHEDULER ========');
 console.log(`Starting scheduler on port ${port}`);
 console.log(`Mode: ${isTestMode ? 'TEST' : 'NORMAL'}`);
-console.log('Environment configuration:');
-const envInfo = initEnvironment(process.env); // Initialize with Railway environment variables
-console.log(`LISTMONK_API_URL: ${process.env.LISTMONK_API_URL ? '✓ configured' : '✗ not configured'}`);
-console.log(`LISTMONK_API_KEY: ${process.env.LISTMONK_API_KEY ? '✓ configured' : '✗ not configured'}`);
-console.log(`GOOGLE_AI_API_KEY: ${process.env.GOOGLE_AI_API_KEY ? '✓ configured' : '✗ not configured'}`);
-console.log(`BLUESKY_HANDLE: ${process.env.BLUESKY_HANDLE ? '✓ configured' : '✗ not configured'}`);
-console.log(`BLUESKY_PASSWORD: ${process.env.BLUESKY_PASSWORD ? '✓ configured' : '✗ not configured'}`);
-console.log('==============================================');
-
-// Health check endpoint
-app.get('/', (req, res) => {
-  const blueskyConfigured = process.env.BLUESKY_HANDLE && process.env.BLUESKY_PASSWORD;
-  
-  res.send(`
-    <html>
-      <head>
-        <title>HN Buddy Newsletter Scheduler</title>
-        <style>
-          body { font-family: system-ui, sans-serif; max-width: 800px; margin: 0 auto; padding: 20px; }
-          .status { padding: 10px; border-radius: 4px; margin: 10px 0; }
-          .success { background-color: #d4edda; color: #155724; }
-          .warning { background-color: #fff3cd; color: #856404; }
-          .test-mode { background-color: #fff3cd; color: #856404; }
-          .actions { margin-top: 20px; }
-          .btn { display: inline-block; padding: 8px 16px; background: #f60; color: white; text-decoration: none; border-radius: 4px; margin-right: 10px; }
-          .config-list { margin: 10px 0; }
-          .config-item { margin: 5px 0; }
-          .configured { color: #28a745; }
-          .not-configured { color: #dc3545; }
-        </style>
-      </head>
-      <body>
-        <h1>HN Buddy Newsletter Scheduler</h1>
-        <div class="status success">
-          <strong>Service is running</strong>
-        </div>
-        ${isTestMode ? `
-        <div class="status test-mode">
-          <strong>TEST MODE ACTIVE</strong> - Cron job will run every minute for testing
-        </div>
-        ` : ''}
-        ${!blueskyConfigured ? `
-        <div class="status warning">
-          <strong>Bluesky posting disabled</strong> - Configure BLUESKY_HANDLE and BLUESKY_PASSWORD to enable
-        </div>
-        ` : ''}
-        
-        <h3>Configuration Status</h3>
-        <div class="config-list">
-          <div class="config-item">Newsletter: <span class="configured">✓ Configured</span></div>
-          <div class="config-item">Bluesky: <span class="${blueskyConfigured ? 'configured' : 'not-configured'}">${blueskyConfigured ? '✓ Configured' : '✗ Not configured'}</span></div>
-        </div>
-        
-        <p>This service automatically generates and sends the HN Buddy newsletter ${isTestMode ? 'every minute (TEST MODE)' : 'every day at 8:00 JST (23:00 UTC)'}${blueskyConfigured ? ' and posts to Bluesky' : ''}.</p>
-        <p>Last startup: ${new Date().toISOString()}</p>
-        <p>Next scheduled run: ${getNextRunTime()}</p>
-        <div class="actions">
-          <a href="/trigger" class="btn">Trigger Newsletter Now</a>
-          <a href="/ping" class="btn" style="background: #6c757d;">Ping Service</a>
-        </div>
-      </body>
-    </html>
-  `);
-});
-
-// Manual trigger endpoint
-app.get('/trigger', async (req, res) => {
-  try {
-    console.log('Manual newsletter generation and posting triggered');
-    const result = await generateNewsletterAndPost();
-    res.json(result);
-  } catch (error) {
-    console.error('Error in manual trigger:', error);
-    res.status(500).json({ 
-      success: false, 
-      error: error instanceof Error ? error.message : String(error) 
-    });
-  }
-});
-
-// Trigger to log to keep the service awake
-app.get('/ping', (req, res) => {
-  console.log('Ping received at', new Date().toISOString());
-  res.send('pong');
-});
-
-// Test Bluesky posting endpoint
-app.get('/test-bluesky', async (req, res) => {
-  try {
-    console.log('Testing Bluesky posting...');
-    const result = await postToBluesky();
-    res.json(result);
-  } catch (error) {
-    console.error('Error in Bluesky test:', error);
-    res.status(500).json({ 
-      success: false, 
-      error: error instanceof Error ? error.message : String(error) 
-    });
-  }
-});
-
-// Schedule: Run every day at 8:00 JST (23:00 UTC, since JST = UTC+9)
-// Cron format: minute hour day-of-month month day-of-week
-// See https://www.npmjs.com/package/node-cron for details
-// In test mode, run every minute for easier testing
-const CRON_SCHEDULE = isTestMode ? '* * * * *' : '0 23 * * *';
+initEnvironment(process.env);
+for (const key of ['LISTMONK_API_URL', 'LISTMONK_API_KEY', 'GOOGLE_AI_API_KEY', 'TRIGGER_TOKEN']) {
+  console.log(`${key}: ${process.env[key] ? '✓ configured' : '✗ not configured'}`);
+}
+for (const p of POSTERS) {
+  console.log(`${p.name}: ${p.isConfigured() ? '✓ enabled' : '✗ disabled'}`);
+}
 console.log(`CRON SCHEDULE: ${CRON_SCHEDULE} (${isTestMode ? 'every minute - TEST MODE' : 'daily at 23:00 UTC (8:00 JST)'})`);
+console.log('==============================================');
 
 cron.schedule(CRON_SCHEDULE, async () => {
   console.log(`Newsletter generation and posting triggered by schedule at ${new Date().toISOString()}`);
-  
-  try {
-    const result = await generateNewsletterAndPost();
-    console.log('Scheduled newsletter and posting result:', result);
-  } catch (error) {
-    console.error('Error in scheduled newsletter generation and posting:', error);
-  }
-});
+  const result = await runExclusive(generateNewsletterAndPost);
+  console.log('Scheduled newsletter and posting result:', JSON.stringify(result));
+}, { timezone: 'Etc/UTC' });
 
-// Function to calculate the next run time based on cron schedule
-function getNextRunTime() {
-  const cronInstance = cron.schedule(CRON_SCHEDULE, () => {});
-  const nextDate = cronInstance.nextDate();
-  cronInstance.stop();
-  return nextDate.toISOString();
-}
-
-// Start the server
 app.listen(port, () => {
   console.log(`HN Buddy Newsletter scheduler running on port ${port}`);
-  
-  if (isTestMode) {
-    console.log('⚠️ TEST MODE ACTIVE - Newsletter will be generated every minute');
-    console.log('Run npm start for normal mode (daily at 8:00 JST / 23:00 UTC)');
-  }
-  
-  const blueskyConfigured = process.env.BLUESKY_HANDLE && process.env.BLUESKY_PASSWORD;
-  if (blueskyConfigured) {
-    console.log('🦋 Bluesky posting enabled');
-  } else {
-    console.log('⚠️ Bluesky posting disabled - configure BLUESKY_HANDLE and BLUESKY_PASSWORD to enable');
-  }
 });
