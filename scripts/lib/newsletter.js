@@ -400,7 +400,9 @@ export async function generateAndSendNewsletter() {
     console.log(`JST reference date: ${jstYesterday.toISOString().split('T')[0]}`);
 
     // Check if this campaign already exists
-    const checkUrl = `${LISTMONK_API_URL}/api/campaigns?query=${encodeURIComponent(expectedCampaignName)}&page=1&per_page=1`;
+    // The search is a substring match ("…11月2日" also matches "…11月20日"),
+    // so fetch several results and compare names exactly.
+    const checkUrl = `${LISTMONK_API_URL}/api/campaigns?query=${encodeURIComponent(expectedCampaignName)}&page=1&per_page=50`;
 
     const checkResponse = await fetchWithTimeout(checkUrl, {
         method: 'GET',
@@ -416,8 +418,9 @@ export async function generateAndSendNewsletter() {
         throw new Error(`Failed to check for existing campaigns (Status ${checkResponse.status}): ${errorText}. Aborting to avoid a duplicate send.`);
     } else {
         const checkData = await checkResponse.json();
-        if (checkData.data?.results && checkData.data.results.length > 0) {
-            console.log(`Campaign '${expectedCampaignName}' already exists (ID: ${checkData.data.results[0].id}). Skipping creation.`);
+        const existing = (checkData.data?.results || []).find(c => c.name === expectedCampaignName);
+        if (existing) {
+            console.log(`Campaign '${expectedCampaignName}' already exists (ID: ${existing.id}). Skipping creation.`);
             return { 
                 success: true,
                 message: `Newsletter for ${formattedDateCheck} already sent. Skipped.`,

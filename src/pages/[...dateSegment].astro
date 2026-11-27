@@ -211,7 +211,9 @@ if (dateParseError) {
 
     const encodedCredentials = btoa(LISTMONK_API_CREDENTIALS);
     const listmonkCampaignsUrl = `${LISTMONK_API_URL}/api/campaigns`;
-    const params = new URLSearchParams({ query: expectedCampaignName, page: '1', per_page: '1' });
+    // The search is a substring match ("…1月2日" also matches "…1月20日"),
+    // so fetch several results and pick the exact name.
+    const params = new URLSearchParams({ query: expectedCampaignName, page: '1', per_page: '50' });
     const checkUrl = `${listmonkCampaignsUrl}?${params.toString()}`;
 
     const response = await fetch(checkUrl, {
@@ -236,8 +238,8 @@ if (dateParseError) {
       }
     } else { // response.ok
         const responseData = await response.json() as ListmonkCampaignsResponse;
-        if (responseData.data?.results && responseData.data.results.length > 0) {
-          const campaign = responseData.data.results[0];
+        const campaign = (responseData.data?.results || []).find(c => c.name === expectedCampaignName);
+        if (campaign) {
           if (campaign.body) {
             campaignContent = campaign.body;
             Astro.response.headers.set('Cache-Control', 'public, max-age=1, s-maxage=86400'); // Cache successful content
