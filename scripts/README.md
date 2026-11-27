@@ -112,6 +112,7 @@ Manual triggers require `Authorization: Bearer $TRIGGER_TOKEN` and are disabled 
 | `LISTMONK_API_URL` | URL of your Listmonk instance | Yes |
 | `LISTMONK_API_KEY` | API key for Listmonk | Yes |
 | `GOOGLE_AI_API_KEY` | Google AI API key for Gemini | Yes |
+| `LISTMONK_LIST_IDS` | Comma-separated list IDs each issue is sent to (default: `1`) | No |
 | `TRIGGER_TOKEN` | Secret for manual triggers (`openssl rand -hex 32`) | No (manual triggers disabled if unset) |
 | `SITE_BASE_URL` | Public site URL used in announcements (default: `https://hn-matome.pages.dev`) | No |
 | `BLUESKY_HANDLE` / `BLUESKY_PASSWORD` | Bluesky handle and **App Password** | No |

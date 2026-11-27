@@ -5,6 +5,8 @@ interface CloudflareEnv {
   ASTRO_LISTMONK_API_URL: string;
   ASTRO_LISTMONK_API_KEY: string;
   ASTRO_TURNSTILE_SECRET_KEY: string;
+  ASTRO_LISTMONK_SUBSCRIBE_LIST_ID?: string;
+  PUBLIC_TURNSTILE_SITE_KEY?: string;
   // Add other Cloudflare bindings (like KV, D1, etc.) or environment variables here as needed
   // EXAMPLE_KV_NAMESPACE: KVNamespace;
   // EXAMPLE_DO: DurableObjectNamespace;

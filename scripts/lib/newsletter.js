@@ -71,6 +71,7 @@ export function sanitizeSummaryHtml(html, allowedLinks = new Set()) {
 let LISTMONK_API_URL;
 let LISTMONK_API_KEY; 
 let GOOGLE_AI_API_KEY;
+let LISTMONK_LIST_IDS = [1];
 
 // Initialize environment variables based on runtime context
 export function initEnvironment(env) {
@@ -79,6 +80,9 @@ export function initEnvironment(env) {
     LISTMONK_API_URL = env.LISTMONK_API_URL || 'http://localhost:9000';
     LISTMONK_API_KEY = env.LISTMONK_API_KEY || '';
     GOOGLE_AI_API_KEY = env.GOOGLE_AI_API_KEY || '';
+    // Lists each issue is sent to, e.g. "1,2" (existing list + double opt-in list)
+    const ids = String(env.LISTMONK_LIST_IDS || '1').split(',').map(x => Number(x.trim())).filter(n => Number.isInteger(n) && n > 0);
+    LISTMONK_LIST_IDS = ids.length ? ids : [1];
   }
   
   return {
@@ -479,7 +483,7 @@ export async function generateAndSendNewsletter() {
     const campaignPayload = {
       name: expectedCampaignName, 
       subject: expectedCampaignName, 
-      lists: [1], 
+      lists: LISTMONK_LIST_IDS,
       type: "regular",
       content_type: "html",
       body: htmlContentFragment, 

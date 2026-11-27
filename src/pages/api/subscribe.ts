@@ -102,11 +102,16 @@ export const POST: APIRoute = async ({ request, locals }) => {
       );
     }
 
+    // New sign-ups go to a double opt-in list: Listmonk e-mails a
+    // confirmation link, and unconfirmed addresses receive no campaigns.
+    // This stops people from subscribing someone else's address.
+    const listId = Number(cloudflareEnv.ASTRO_LISTMONK_SUBSCRIBE_LIST_ID || '1');
     const subscriberData = {
       email: email,
       name: name,
-      status: 'enabled', 
-      lists: [1], 
+      status: 'enabled',
+      lists: [listId],
+      preconfirm_subscriptions: false,
     };
 
     const encodedCredentials = btoa(LISTMONK_API_CREDENTIALS);
@@ -121,27 +126,20 @@ export const POST: APIRoute = async ({ request, locals }) => {
       body: JSON.stringify(subscriberData),
     });
 
-    if (!response.ok) {
-      let errorData: any = {};
-      try {
-        errorData = await response.json();
-      } catch (e) {
-        const textResponse = await response.text();
-        errorData = { message: textResponse || `Subscription failed with status ${response.status}.` };
-      }
-      console.error(`Listmonk subscription failed (Status ${response.status}):`, errorData);
-      const errorMessage = (typeof errorData === 'object' && errorData !== null && 'message' in errorData) 
-                            ? String(errorData.message) 
-                            : `Subscription failed with status ${response.status}.`;
+    // 409 = address already exists. Answer exactly as for a new sign-up so
+    // the form cannot be used to find out who is subscribed.
+    if (!response.ok && response.status !== 409) {
+      const detail = await response.text().catch(() => '');
+      console.error(`Listmonk subscription failed (Status ${response.status}):`, detail);
       return new Response(
-        JSON.stringify({ message: errorMessage, success: false, errorDetail: errorData }),
-        { status: response.status, headers: { 'Content-Type': 'application/json' } }
+        JSON.stringify({ message: '登録処理に失敗しました。時間をおいて再度お試しください。', success: false }),
+        { status: 502, headers: { 'Content-Type': 'application/json' } }
       );
     }
 
     return new Response(
       JSON.stringify({
-        message: "登録に成功しました! HN 日々のまとめを毎日 8:00 AM UTC にメールでお送りします。",
+        message: "確認メールを送信しました。メール内のリンクをクリックすると登録が完了し、毎朝8時（日本時間）にHN 日々のまとめをお届けします。",
         success: true,
       }),
       { status: 200, headers: { 'Content-Type': 'application/json' } }
@@ -149,9 +147,8 @@ export const POST: APIRoute = async ({ request, locals }) => {
 
   } catch (error) {
     console.error('Error processing subscription after Turnstile check:', error);
-    const errorMessage = error instanceof Error ? error.message : "An unexpected error occurred.";
     return new Response(
-      JSON.stringify({ message: `Error processing subscription: ${errorMessage}`, success: false }),
+      JSON.stringify({ message: '登録処理に失敗しました。時間をおいて再度お試しください。', success: false }),
       { status: 500, headers: { 'Content-Type': 'application/json' } }
     );
   }
